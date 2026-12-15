@@ -361,6 +361,8 @@ namespace IPOInvestmentManagement.Services
                 }
             }
 
+            await DispatchListingDayAllotmentNotificationsAsync(nowIst, cancellationToken);
+
             return result;
         }
 
@@ -529,6 +531,113 @@ namespace IPOInvestmentManagement.Services
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error while dispatching investor notifications for IPO #{IpoId} transition to {Status}", ipo.IPO_id, newStatus);
+            }
+        }
+
+        private async Task DispatchListingDayAllotmentNotificationsAsync(
+            DateTime nowIst,
+            CancellationToken cancellationToken)
+        {
+            var listingIpos = await _context.IPOs
+                .AsNoTracking()
+                .Where(ipo => ipo.Allotment_finalized &&
+                              ipo.Listing_date.HasValue &&
+                              ipo.Listing_date.Value.Date <= nowIst.Date)
+                .ToListAsync(cancellationToken);
+
+            foreach (IPO ipo in listingIpos)
+            {
+                var applicantResults = await (
+                    from application in _context.IPOApplications.AsNoTracking()
+                    join user in _context.Users.AsNoTracking()
+                        on application.User_id equals user.User_id
+                    join allotment in _context.IPOAllotments.AsNoTracking()
+                        on application.Application_id equals allotment.Application_id into allotments
+                    from allotment in allotments.DefaultIfEmpty()
+                    where application.IPO_id == ipo.IPO_id &&
+                          (application.Status == null ||
+                           (application.Status != "Cancelled" && application.Status != "Rejected")) &&
+                          user.Role == "Investor"
+                    select new
+                    {
+                        user.User_id,
+                        user.Email,
+                        user.First_name,
+                        user.Last_name,
+                        application.Application_id,
+                        application.Application_number,
+                        application.Applied_shares,
+                        AllottedShares = allotment == null ? 0 : allotment.Allotted_shares
+                    })
+                    .ToListAsync(cancellationToken);
+
+                foreach (var investorApplications in applicantResults.GroupBy(result => result.User_id))
+                {
+                    var investor = investorApplications.First();
+                    string title = $"Listing Day Update: IPO #{ipo.IPO_id} - {ipo.IPO_name}";
+                    if (title.Length > 200)
+                    {
+                        title = title[..200];
+                    }
+
+                    bool alreadyNotified = await _context.SystemNotifications
+                        .AnyAsync(notification =>
+                            notification.User_id == investor.User_id &&
+                            notification.Title == title,
+                            cancellationToken);
+                    if (alreadyNotified)
+                    {
+                        continue;
+                    }
+
+                    string outcomes = string.Join(
+                        "\n",
+                        investorApplications.Select(application =>
+                        {
+                            string status = application.AllottedShares == 0
+                                ? "Not allotted"
+                                : application.AllottedShares < application.Applied_shares
+                                    ? "Partially allotted"
+                                    : "Allotted";
+                            string applicationNumber = application.Application_number ??
+                                application.Application_id.ToString();
+                            return $"- Application #{applicationNumber}: {status} ({application.AllottedShares:N0} of {application.Applied_shares:N0} shares).";
+                        }));
+                    string listingDate = ipo.Listing_date!.Value.ToString("dd MMM yyyy");
+                    string message = $"Listing day update for {ipo.IPO_name} ({listingDate}). Your allotment result(s):\n{outcomes}";
+
+                    _context.SystemNotifications.Add(new SystemNotification
+                    {
+                        User_id = investor.User_id,
+                        Title = title,
+                        Message = message,
+                        Created_at = nowIst,
+                        Is_read = false
+                    });
+                    await _context.SaveChangesAsync(cancellationToken);
+
+                    if (string.IsNullOrWhiteSpace(investor.Email))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        await _emailService.SendAsync(
+                            investor.Email,
+                            $"{investor.First_name} {investor.Last_name}".Trim(),
+                            title,
+                            message);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(
+                            ex,
+                            "Failed to send listing-day allotment result email to {Email} for IPO #{IpoId}.",
+                            investor.Email,
+                            ipo.IPO_id);
+                    }
+                }
             }
         }
     }
